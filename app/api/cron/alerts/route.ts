@@ -2,8 +2,14 @@ import { createAdminClient } from '@/lib/supabase/admin'
 import { Resend } from 'resend'
 import { NextResponse } from 'next/server'
 import { timingSafeEqual } from 'crypto'
+import {
+  addDays, brisbaneDate, cleanAlertDays, collectDeadlines, daysText, findDueReminders,
+  type ContractDates, type Deadline, type SentAlert,
+} from '@/lib/alerts'
 
 export const runtime = 'nodejs'
+// Never run this at build time or cache it.
+export const dynamic = 'force-dynamic'
 
 function secretMatches(header: string | null): boolean {
   const secret = process.env.CRON_SECRET
@@ -23,51 +29,55 @@ function escapeHtml(s: string): string {
     .replace(/"/g, '&quot;')
 }
 
-// Alert dates are calendar dates; compute "today" in the product's home
-// timezone so alerts don't shift a day depending on the server's UTC clock.
-function brisbaneToday(): Date {
-  const ymd = new Date().toLocaleDateString('en-CA', { timeZone: 'Australia/Brisbane' })
-  return new Date(`${ymd}T00:00:00Z`)
-}
-
-function addDays(base: Date, days: number): string {
-  const d = new Date(base)
-  d.setUTCDate(d.getUTCDate() + days)
-  return d.toISOString().split('T')[0]
-}
+// Resend rejects bursts, so leave a gap between emails.
+const SEND_GAP_MS = 600
 
 // Called by Vercel Cron or any scheduler — protected by CRON_SECRET
 export async function GET(request: Request) {
+  // Without the secret Vercel's own cron call is rejected too, so say why.
+  if (!process.env.CRON_SECRET) {
+    console.error('[cron/alerts] CRON_SECRET is not set: no reminders can be sent')
+  }
   if (!secretMatches(request.headers.get('authorization'))) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
   }
 
   if (!process.env.SUPABASE_SERVICE_ROLE_KEY || !process.env.RESEND_API_KEY) {
+    console.error('[cron/alerts] SUPABASE_SERVICE_ROLE_KEY or RESEND_API_KEY is not set: no reminders can be sent')
     return NextResponse.json({ error: 'Missing SUPABASE_SERVICE_ROLE_KEY or RESEND_API_KEY' }, { status: 500 })
   }
 
   const supabase = createAdminClient()
   const resend = new Resend(process.env.RESEND_API_KEY)
-  const today = brisbaneToday()
+  const today = brisbaneDate()
   let sent = 0
   let skipped = 0
+  let failed = 0
 
   // Get all users with email alerts enabled
-  const { data: settings } = await supabase
+  const { data: settings, error: settingsError } = await supabase
     .from('user_settings')
     .select('user_id, alert_days_before, email_alerts_enabled, extra_recipients')
     .eq('email_alerts_enabled', true)
 
+  if (settingsError) {
+    console.error('[cron/alerts] Could not load user settings:', settingsError.message)
+    return NextResponse.json({ error: 'Could not load user settings' }, { status: 500 })
+  }
   if (!settings?.length) {
     return NextResponse.json({ sent: 0, skipped: 0, message: 'No users with alerts enabled' })
   }
 
   // Email alerts are a paid feature (Starter+). Enforce here — the settings
   // toggle is client UX only.
-  const { data: plans } = await supabase
+  const { data: plans, error: plansError } = await supabase
     .from('users')
     .select('id, plan_tier')
     .in('id', settings.map(row => row.user_id as string))
+  if (plansError) {
+    console.error('[cron/alerts] Could not load plans:', plansError.message)
+    return NextResponse.json({ error: 'Could not load plans' }, { status: 500 })
+  }
   const tierById = new Map((plans ?? []).map(p => [p.id as string, p.plan_tier as string]))
 
   for (const row of settings) {
@@ -75,74 +85,94 @@ export async function GET(request: Request) {
       skipped++
       continue
     }
-    const alertDays = (row.alert_days_before as number[]) ?? [90, 60, 30, 14, 7]
+    const alertDays = cleanAlertDays(row.alert_days_before)
+    if (!alertDays.length) continue
     const extraRecipients = (row.extra_recipients as string[]) ?? []
+    const lastDate = addDays(today, Math.max(...alertDays))
 
     // Fetch user email from auth
-    const { data: { user } } = await supabase.auth.admin.getUserById(row.user_id as string)
-    if (!user?.email) continue
+    const { data: { user }, error: userError } = await supabase.auth.admin.getUserById(row.user_id as string)
+    if (userError || !user?.email) {
+      console.error('[cron/alerts] No email address for user', row.user_id, userError?.message ?? '')
+      failed++
+      continue
+    }
 
     const recipients = [user.email, ...extraRecipients]
 
-    // Map each target date back to its days-before value, then fetch all of
-    // this user's matching events in one query instead of one per alert day.
-    const dateToDays = new Map(alertDays.map(days => [addDays(today, days), days]))
+    const [eventsRes, contractsRes, sentRes] = await Promise.all([
+      supabase
+        .from('contract_events')
+        .select('contract_id, event_label, event_date, contracts(contract_name)')
+        .eq('user_id', row.user_id)
+        .gte('event_date', today)
+        .lte('event_date', lastDate),
+      supabase
+        .from('contracts')
+        .select('id, contract_name, end_date, renewal_date, notice_deadline')
+        .eq('user_id', row.user_id),
+      supabase
+        .from('alerts_log')
+        .select('contract_id, alert_type, days_before, sent_at')
+        .eq('user_id', row.user_id)
+        .gte('sent_at', `${addDays(today, -366)}T00:00:00Z`),
+    ])
+    const loadError = eventsRes.error ?? contractsRes.error ?? sentRes.error
+    if (loadError) {
+      // Never send without the log, or people could get the same email daily.
+      console.error('[cron/alerts] Could not load deadlines for user', row.user_id, loadError.message)
+      failed++
+      continue
+    }
 
-    const { data: events } = await supabase
-      .from('contract_events')
-      .select('id, contract_id, event_label, event_date, contracts(contract_name)')
-      .eq('user_id', row.user_id)
-      .in('event_date', Array.from(dateToDays.keys()))
+    const events: Deadline[] = (eventsRes.data ?? []).map(e => ({
+      contractId: e.contract_id as string,
+      contractName: (e.contracts as { contract_name?: string } | null)?.contract_name ?? 'Your contract',
+      label: e.event_label as string,
+      date: e.event_date as string,
+    }))
+    const deadlines = collectDeadlines(events, (contractsRes.data ?? []) as ContractDates[])
+    const due = findDueReminders(deadlines, alertDays, (sentRes.data ?? []) as SentAlert[], today)
+    const siteUrl = process.env.NEXT_PUBLIC_SITE_URL ?? 'https://controva.co'
 
-    if (!events?.length) continue
-
-    // One dedup query for all of this user's candidate alerts
-    const { data: alreadySent } = await supabase
-      .from('alerts_log')
-      .select('contract_id, alert_type, days_before')
-      .eq('user_id', row.user_id)
-      .in('contract_id', Array.from(new Set(events.map(e => e.contract_id))))
-
-    const sentKeys = new Set(
-      (alreadySent ?? []).map(a => `${a.contract_id}|${a.alert_type}|${a.days_before}`)
-    )
-
-    for (const event of events) {
-      const days = dateToDays.get(event.event_date as string)
-      if (days === undefined) continue
-
-      if (sentKeys.has(`${event.contract_id}|${event.event_label}|${days}`)) {
-        skipped++
-        continue
-      }
-
-      const contractName = (event.contracts as { contract_name?: string } | null)?.contract_name ?? 'Your contract'
-      const siteUrl = process.env.NEXT_PUBLIC_SITE_URL ?? 'https://controva.co'
-
+    for (const reminder of due) {
+      if (sent + failed > 0) await new Promise(resolve => setTimeout(resolve, SEND_GAP_MS))
       try {
-        await resend.emails.send({
+        // Resend reports failures in `error` instead of throwing. Only log the
+        // alert as sent if it was accepted, so a failed one is tried again.
+        const { error: sendError } = await resend.emails.send({
           from: 'Controva <alerts@controva.co>',
           to: recipients,
-          subject: `${event.event_label} in ${days} day${days !== 1 ? 's' : ''} — ${contractName}`,
-          html: buildEmailHtml({ contractName, eventLabel: event.event_label as string, days, eventDate: event.event_date as string, contractId: event.contract_id as string, siteUrl }),
+          subject: `${reminder.label} ${daysText(reminder.daysLeft)} — ${reminder.contractName}`,
+          html: buildEmailHtml({
+            contractName: reminder.contractName,
+            eventLabel: reminder.label,
+            days: reminder.daysLeft,
+            eventDate: reminder.date,
+            contractId: reminder.contractId,
+            siteUrl,
+          }),
         })
-
-        await supabase.from('alerts_log').insert({
-          contract_id: event.contract_id,
-          user_id: row.user_id,
-          alert_type: event.event_label,
-          days_before: days,
-        })
-
+        if (sendError) throw new Error(`${sendError.name}: ${sendError.message}`)
         sent++
+
+        const { error: logError } = await supabase.from('alerts_log').insert({
+          contract_id: reminder.contractId,
+          user_id: row.user_id,
+          alert_type: reminder.label,
+          days_before: reminder.threshold,
+        })
+        if (logError) console.error('[cron/alerts] Sent, but could not log alert:', logError.message)
       } catch (err) {
         // Log but don't abort — one failed email shouldn't stop the rest
         console.error('[cron/alerts] Failed to send alert:', err)
+        failed++
       }
     }
   }
 
-  return NextResponse.json({ sent, skipped })
+  // A non-200 makes failed runs stand out in Vercel's cron logs.
+  return NextResponse.json({ sent, skipped, failed }, { status: failed ? 500 : 200 })
 }
 
 function buildEmailHtml({ contractName, eventLabel, days, eventDate, contractId, siteUrl }: {
@@ -182,7 +212,7 @@ function buildEmailHtml({ contractName, eventLabel, days, eventDate, contractId,
       </div>
 
       <h1 style="color:#F2F0EB;font-size:20px;font-weight:600;margin:0 0 8px 0;line-height:1.3">
-        ${safeLabel} in ${days} day${days !== 1 ? 's' : ''}
+        ${safeLabel} ${daysText(days)}
       </h1>
       <p style="color:#9BA1AC;font-size:14px;margin:0 0 8px 0;line-height:1.6">
         <strong style="color:#F2F0EB">${safeName}</strong>
